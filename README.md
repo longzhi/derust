@@ -33,3 +33,7 @@ swift build && .build/debug/Derust --snapshot /tmp/panel.png   # 扫描后把面
 
 - `Sources/DerustCore`：扫描（`Scanner`）、统计大小（`Sizer`，调用 `du`）、清理（`Cleaner`）。没有 UI 依赖。
 - `Sources/Derust`：SwiftUI `MenuBarExtra` 界面和状态（`Store`）。
+
+## 许可证
+
+[MIT](LICENSE)
