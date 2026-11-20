@@ -1,39 +1,47 @@
 # Derust
 
-macOS 菜单栏工具，扫描并清理 Rust（Cargo）项目的 `target` 目录。
+Derust is a macOS menu bar app. It finds the `target` directories of Rust (Cargo) projects and removes them to free disk space.
 
-## 功能
+Each git worktree has its own `target` directory. If you use AI coding tools such as Claude Code and Codex, which make a worktree for each task, these directories can use hundreds of gigabytes.
 
-- 扫描 `~/workspace` 和 `~/.codex/worktrees`（可在设置里改），识别含 `CACHEDIR.TAG` 的 Cargo `target` 目录。
-- 标出来源：Claude worktree（`<项目>/.claude/worktrees/`）、Codex worktree、主仓库。
-- 标出"过期"（N 天未构建）和"已失效"（git 已不再记录这个 worktree）。
-- 两种清理方式：
-  - **清理增量缓存**：只删除 `incremental` 目录，依赖不用重新编译。
-  - **删除 target**：效果等同 `cargo clean`。
-- 一键清理全部过期目录。
-- 正在构建的目录（cargo 持有 `.cargo-lock` 的 flock）会跳过。
-- 清理先把目录改名（立即完成），再在后台删除。中途退出时，下次扫描会删除遗留目录。
-- 每 30 分钟检查可用空间，低于阈值时发系统通知（每 6 小时最多一次）。
+## Features
 
-## 构建和安装
+- Scans `~/workspace` and `~/.codex/worktrees`. You can change these folders in Settings.
+- Finds Cargo `target` directories by their `CACHEDIR.TAG` file.
+- Shows the source of each directory: Claude worktree (`<project>/.claude/worktrees/`), Codex worktree, or main repository.
+- Marks a directory as **stale** if no build occurred in it for N days. Marks it as **orphan** if git no longer knows its worktree.
+- Gives two cleanup modes:
+  - **Clean incremental cache**: removes only the `incremental` directories. Dependencies do not compile again.
+  - **Delete target**: removes the full directory. This has the same effect as `cargo clean`.
+- Removes all stale directories with one click.
+- Skips directories where a build is running. Cargo holds a `flock` on `.cargo-lock` during a build, and Derust checks for this lock.
+- Renames a directory first, which is instant, and then deletes it in the background. If the app stops during a deletion, the next scan completes it.
+- Checks free disk space every 30 minutes. Sends a notification when free space is below a threshold (maximum one notification in 6 hours).
+
+## Requirements
+
+- macOS 14 or later
+- Swift 6 toolchain (Xcode or Command Line Tools)
+
+## Build and install
 
 ```bash
-./scripts/bundle.sh            # 生成 build/Derust.app
-./scripts/bundle.sh --install  # 复制到 /Applications 并启动
+./scripts/bundle.sh            # Builds build/Derust.app
+./scripts/bundle.sh --install  # Copies the app to /Applications and starts it
 ```
 
-## 开发
+## Development
 
 ```bash
-swift test                                   # 运行核心库测试
-swift build && .build/debug/Derust --snapshot /tmp/panel.png   # 扫描后把面板渲染成 PNG
+swift test                                                     # Runs the core library tests
+swift build && .build/debug/Derust --snapshot /tmp/panel.png   # Scans, then renders the panel to a PNG file
 ```
 
-代码结构：
+Code structure:
 
-- `Sources/DerustCore`：扫描（`Scanner`）、统计大小（`Sizer`，调用 `du`）、清理（`Cleaner`）。没有 UI 依赖。
-- `Sources/Derust`：SwiftUI `MenuBarExtra` 界面和状态（`Store`）。
+- `Sources/DerustCore`: scan (`Scanner`), disk usage (`Sizer`, which uses `du`), and cleanup (`Cleaner`). No UI dependencies.
+- `Sources/Derust`: the SwiftUI `MenuBarExtra` UI and app state (`Store`).
 
-## 许可证
+## License
 
 [MIT](LICENSE)
