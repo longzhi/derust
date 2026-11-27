@@ -41,6 +41,7 @@ Code structure:
 
 - `Sources/DerustCore`: scan (`Scanner`), disk usage (`Sizer`, which uses `du`), and cleanup (`Cleaner`). No UI dependencies.
 - `Sources/Derust`: the SwiftUI `MenuBarExtra` UI and app state (`Store`).
+- `Resources/AppIcon.icns`: the app icon. `scripts/make-icon.swift` draws it.
 
 ## License
 
