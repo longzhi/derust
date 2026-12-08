@@ -1,6 +1,6 @@
 import Foundation
 
-/// Where a Cargo target directory comes from.
+/// Where a project directory comes from.
 public enum Source: String, Sendable, CaseIterable {
     case claudeWorktree
     case codexWorktree
@@ -14,11 +14,33 @@ public enum Source: String, Sendable, CaseIterable {
     }
 }
 
-/// One Cargo `target` directory found on disk.
-public struct TargetDir: Identifiable, Hashable, Sendable {
+public enum DiskItemKind: Hashable, Sendable {
+    case cargo
+    case modelWeights
+    case modelStore(String, modelNames: [String] = [])
+    case pythonEnvironment
+    case pythonCache(String)
+    case uvCache
+    case nodeDependencies
+    case nodeCache(String)
+
+    public var canClean: Bool {
+        self == .cargo || canMoveToTrash
+    }
+
+    public var canMoveToTrash: Bool {
+        switch self {
+        case .cargo, .modelStore, .uvCache: false
+        default: true
+        }
+    }
+}
+
+/// A file or directory found on disk.
+public struct DiskItem: Identifiable, Hashable, Sendable {
     public var id: String { path.path }
-    /// The `target` directory itself.
     public let path: URL
+    public let kind: DiskItemKind
     public let source: Source
     /// Latest build activity found in the directory.
     public let lastModified: Date
@@ -27,9 +49,10 @@ public struct TargetDir: Identifiable, Hashable, Sendable {
     public var sizeBytes: Int64?
     public var incrementalBytes: Int64?
 
-    public init(path: URL, source: Source, lastModified: Date, isOrphanWorktree: Bool,
+    public init(path: URL, kind: DiskItemKind = .cargo, source: Source, lastModified: Date, isOrphanWorktree: Bool,
                 sizeBytes: Int64? = nil, incrementalBytes: Int64? = nil) {
         self.path = path
+        self.kind = kind
         self.source = source
         self.lastModified = lastModified
         self.isOrphanWorktree = isOrphanWorktree
@@ -37,10 +60,10 @@ public struct TargetDir: Identifiable, Hashable, Sendable {
         self.incrementalBytes = incrementalBytes
     }
 
-    /// The directory that holds `target` (the Cargo project or workspace root).
+    /// The parent directory of the item.
     public var projectPath: URL { path.deletingLastPathComponent() }
 
     public func isStale(days: Int, now: Date = Date()) -> Bool {
-        isOrphanWorktree || now.timeIntervalSince(lastModified) > Double(days) * 86_400
+        kind == .cargo && (isOrphanWorktree || now.timeIntervalSince(lastModified) > Double(days) * 86_400)
     }
 }

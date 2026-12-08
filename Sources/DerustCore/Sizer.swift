@@ -22,17 +22,24 @@ public enum Sizer {
         return kilobytes * 1024
     }
 
-    /// Fills in `sizeBytes` and `incrementalBytes`, a few directories at a time.
-    /// Calls `update` as each directory finishes.
-    public static func measure(_ targets: [TargetDir], concurrency: Int = 4,
-                               update: @escaping @Sendable (TargetDir) async -> Void) async {
-        await withTaskGroup(of: TargetDir.self) { group in
+    /// Measures a few items at a time and reports each result.
+    public static func measure(_ targets: [DiskItem], concurrency: Int = 4,
+                               update: @escaping @Sendable (DiskItem) async -> Void) async {
+        await withTaskGroup(of: DiskItem.self) { group in
             var iterator = targets.makeIterator()
             func addNext() {
                 guard var target = iterator.next() else { return }
                 group.addTask {
-                    target.sizeBytes = diskUsage([target.path])
-                    target.incrementalBytes = diskUsage(Scanner.incrementalDirs(in: target.path))
+                    if target.kind == .modelWeights,
+                       let values = try? target.path.resourceValues(forKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey]),
+                       values.isRegularFile == true, let allocated = values.totalFileAllocatedSize {
+                        target.sizeBytes = Int64(allocated)
+                    } else {
+                        target.sizeBytes = diskUsage([target.path])
+                    }
+                    if target.kind == .cargo {
+                        target.incrementalBytes = diskUsage(Scanner.incrementalDirs(in: target.path))
+                    }
                     return target
                 }
             }

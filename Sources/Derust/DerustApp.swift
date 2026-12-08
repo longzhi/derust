@@ -5,40 +5,95 @@ import SwiftUI
 
 @main
 struct DerustApp: App {
-    @State private var store = Store()
-
-    init() {
-        // No Dock icon, also when started with `swift run`.
-        NSApplication.shared.setActivationPolicy(.accessory)
-        if let i = CommandLine.arguments.firstIndex(of: "--snapshot"), i + 1 < CommandLine.arguments.count {
-            Snapshot.run(store: store, to: URL(fileURLWithPath: CommandLine.arguments[i + 1]))
-        }
-    }
+    @NSApplicationDelegateAdaptor private var delegate: DerustDelegate
 
     var body: some Scene {
+        let store = delegate.store
         MenuBarExtra {
             ContentView().environment(store)
         } label: {
             Image(systemName: store.isLow ? "externaldrive.fill.badge.exclamationmark" : "externaldrive")
+                .accessibilityLabel("Derust")
             if let free = store.freeBytes { Text(Format.bytes(free)) }
         }
         .menuBarExtraStyle(.window)
     }
 }
 
+@MainActor
+final class DerustDelegate: NSObject, NSApplicationDelegate {
+    let store = Store()
+    private var window: NSWindow?
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.accessory)
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = CommandLine.arguments
+        if let i = args.firstIndex(of: "--snapshot"), i + 1 < args.count {
+            Snapshot.run(store: store, to: URL(fileURLWithPath: args[i + 1]))
+        } else if args.contains("--models") {
+            showWindow(category: .models)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        showWindow(category: .all)
+        return false
+    }
+
+    private func showWindow(category: Category) {
+        if window == nil {
+            let view = NSHostingView(rootView: ContentView(category: category).environment(store))
+            let window = NSWindow(contentRect: NSRect(origin: .zero, size: view.fittingSize),
+                                  styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            window.title = "Derust"
+            window.isReleasedWhenClosed = false
+            window.contentView = view
+            window.center()
+            self.window = window
+        }
+        NSApp.activate()
+        window?.makeKeyAndOrderFront(nil)
+    }
+}
+
 struct ContentView: View {
     @Environment(Store.self) private var store
-    /// A delete that waits for confirmation. The panel cannot show system
-    /// dialogs: they take focus, the panel closes, and the action never runs.
-    enum PendingDelete { case selected, stale }
-    @State var pending: PendingDelete?
+    private struct PendingDelete {
+        let ids: Set<DiskItem.ID>
+        var isStale = false
+    }
+    @State private var pending: PendingDelete?
+    @State private var category: Category
+    @State private var selection = Set<DiskItem.ID>()
     @State private var showSettings = false
+
+    init(category: Category = .all) {
+        _category = State(initialValue: category)
+    }
+
+    private var visibleTargets: [DiskItem] {
+        store.targets.filter { category == .all || $0.kind.category == category }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
             Divider()
-            if showSettings { SettingsView() } else { list }
+            if showSettings {
+                SettingsView()
+            } else {
+                Picker("类别", selection: $category) {
+                    ForEach(Category.allCases, id: \.self) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(pending != nil)
+                .onChange(of: category) { _, _ in selection.removeAll() }
+                list
+            }
             Divider()
             footer
         }
@@ -48,6 +103,7 @@ struct ContentView: View {
             store.refreshFree()
             if store.targets.isEmpty { store.scan() }
         }
+        .onChange(of: store.targets.map(\.id)) { _, ids in selection.formIntersection(ids) }
     }
 
     private var header: some View {
@@ -57,19 +113,22 @@ struct ContentView: View {
                     .font(.headline)
                     .foregroundStyle(store.isLow ? .red : .primary)
                 Text(summary).font(.caption).foregroundStyle(.secondary)
+                    .help("占用按项目统计。共享文件可能被重复计入。")
             }
             Spacer()
-            if store.isScanning || store.isMeasuring { ProgressView().controlSize(.small) }
+            if store.isWorking { ProgressView().controlSize(.small) }
             Button { store.scan() } label: { Image(systemName: "arrow.clockwise") }
-                .help("重新扫描").disabled(store.isScanning)
+                .help("重新扫描").disabled(store.isWorking || pending != nil)
             Button { showSettings.toggle() } label: { Image(systemName: showSettings ? "list.bullet" : "gearshape") }
-                .help(showSettings ? "返回列表" : "设置")
+                .help(showSettings ? "返回列表" : "设置").disabled(pending != nil)
         }
     }
 
     private var summary: String {
-        if store.isScanning && store.targets.isEmpty { return "正在扫描…" }
-        var text = "\(store.targets.count) 个 target 目录，共 \(Format.bytes(store.totalBytes))"
+        let items = visibleTargets
+        if store.isScanning && items.isEmpty { return "正在扫描…" }
+        let bytes = items.compactMap(\.sizeBytes).reduce(0, +)
+        var text = "\(items.count) 项，占用 \(Format.bytes(bytes))"
         if store.isMeasuring { text += "（统计中）" }
         return text
     }
@@ -77,14 +136,15 @@ struct ContentView: View {
     private var list: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                ForEach(store.targets) { target in
+                ForEach(visibleTargets) { target in
                     TargetRow(target: target, staleDays: store.staleDays,
-                              selected: store.selection.contains(target.id),
+                              selected: selection.contains(target.id),
                               busy: store.busy.contains(target.id)) {
-                        if store.selection.contains(target.id) {
-                            store.selection.remove(target.id)
+                        guard pending == nil, !store.isWorking else { return }
+                        if selection.contains(target.id) {
+                            selection.remove(target.id)
                         } else {
-                            store.selection.insert(target.id)
+                            selection.insert(target.id)
                         }
                     }
                     Divider()
@@ -93,8 +153,8 @@ struct ContentView: View {
         }
         .frame(height: 380)
         .overlay {
-            if store.targets.isEmpty && !store.isScanning {
-                Text("没有找到 Cargo target 目录").foregroundStyle(.secondary)
+            if visibleTargets.isEmpty && !store.isScanning {
+                Text("没有找到匹配的项目").foregroundStyle(.secondary)
             }
         }
     }
@@ -104,56 +164,80 @@ struct ContentView: View {
             if let message = store.message {
                 Text(message).font(.caption).foregroundStyle(.secondary)
             }
-            if let pending { confirmBar(pending) } else { actionButtons }
+            if let pending { confirmBar(pending) } else if !showSettings { actionButtons }
         }
     }
 
-    private func confirmBar(_ kind: PendingDelete) -> some View {
-        let title = switch kind {
-        case .selected: "删除 \(store.selection.count) 个 target 目录（\(Format.bytes(store.selectedBytes))）？"
-        case .stale: "删除 \(store.staleTargets.count) 个 \(store.staleDays) 天未动的 target 目录（\(Format.bytes(store.staleBytes))）？"
-        }
+    private func confirmBar(_ pending: PendingDelete) -> some View {
+        let items = store.targets.filter { pending.ids.contains($0.id) }
+        let cargoCount = items.filter { $0.kind == .cargo }.count
+        let trashCount = items.count - cargoCount
+        let bytes = items.compactMap(\.sizeBytes).reduce(0, +)
+        let title = pending.isStale
+            ? "清理 \(cargoCount) 个过期 Cargo target（\(Format.bytes(bytes))）？"
+            : "清理所选的 \(items.count) 项（\(Format.bytes(bytes))）？"
         return HStack {
             VStack(alignment: .leading, spacing: 2) {
                 Text(title).fontWeight(.medium)
-                Text("下次构建要完整重新编译。").font(.caption).foregroundStyle(.secondary)
+                if cargoCount > 0 {
+                    Text("永久删除 \(cargoCount) 个 Cargo target。下次构建会重新编译。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if trashCount > 0 {
+                    Text("将 \(trashCount) 项移到废纸篓。清空废纸篓后释放空间。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
+                if items.contains(where: { $0.kind.category == .python || $0.kind.category == .node }) {
+                    Text("请先停止使用所选目录的程序。依赖可能需要重装。")
+                        .font(.caption).foregroundStyle(.secondary)
+                }
             }
             Spacer()
-            Button("取消") { pending = nil }
+            Button("取消") { self.pending = nil }
                 .keyboardShortcut(.cancelAction)
-            Button("删除", role: .destructive) {
-                switch kind {
-                case .selected: store.clean(store.selection, mode: .full)
-                case .stale: store.cleanStale()
-                }
-                pending = nil
+            Button(cargoCount == 0 ? "移到废纸篓" : "确认清理", role: .destructive) {
+                store.clean(pending.ids, mode: .full)
+                selection.subtract(pending.ids)
+                self.pending = nil
             }
             .buttonStyle(.borderedProminent)
             .tint(.red)
+            .disabled(items.isEmpty || store.isWorking)
         }
         .padding(8)
         .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
     }
 
     private var actionButtons: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let selectable = visibleTargets.filter { $0.kind.canClean }
+        let selected = selection.intersection(selectable.map(\.id))
+        let selectedCargo = selected.intersection(selectable.filter { $0.kind == .cargo }.map(\.id))
+        return VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Button("全选") { store.selection = Set(store.targets.map(\.id)) }
-                Button("取消") { store.selection.removeAll() }
-                    .disabled(store.selection.isEmpty)
+                Button("全选") { selection = Set(selectable.map(\.id)) }
+                    .disabled(selectable.isEmpty || store.isWorking)
+                Button("取消") { selection.removeAll() }
+                    .disabled(selection.isEmpty)
                 Spacer()
-                Button("清理增量缓存") { store.clean(store.selection, mode: .incremental) }
-                    .disabled(store.selection.isEmpty)
-                    .help("只删除 incremental 目录，依赖不用重新编译")
-                Button("删除 target") { pending = .selected }
-                    .disabled(store.selection.isEmpty)
+                if category == .all || category == .cargo {
+                    Button("清理 Rust 增量缓存") {
+                        store.clean(selectedCargo, mode: .incremental)
+                        selection.subtract(selectedCargo)
+                    }
+                    .disabled(selectedCargo.isEmpty || store.isWorking)
+                    .help("只清理所选 Cargo target 的 incremental 目录")
+                }
+                Button("清理所选") { pending = PendingDelete(ids: selected) }
+                    .disabled(selected.isEmpty || store.isWorking)
             }
             HStack {
-                Button("清理 \(store.staleDays) 天未动的全部（\(store.staleTargets.count) 个，\(Format.bytes(store.staleBytes))）") {
-                    pending = .stale
+                if category == .all || category == .cargo {
+                    Button("清理过期 Cargo target（\(store.staleTargets.count) 个，\(Format.bytes(store.staleBytes))）") {
+                        pending = PendingDelete(ids: Set(store.staleTargets.map(\.id)), isStale: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(store.staleTargets.isEmpty || store.isWorking)
                 }
-                .buttonStyle(.borderedProminent)
-                .disabled(store.staleTargets.isEmpty)
                 Spacer()
                 Button("退出") { NSApplication.shared.terminate(nil) }
             }
@@ -161,8 +245,27 @@ struct ContentView: View {
     }
 }
 
+enum Category: String, CaseIterable {
+    case all = "全部"
+    case cargo = "Rust"
+    case models = "模型"
+    case python = "Python"
+    case node = "Node.js"
+}
+
+private extension DiskItemKind {
+    var category: Category {
+        switch self {
+        case .cargo: .cargo
+        case .modelWeights, .modelStore: .models
+        case .pythonEnvironment, .pythonCache, .uvCache: .python
+        case .nodeDependencies, .nodeCache: .node
+        }
+    }
+}
+
 struct TargetRow: View {
-    let target: TargetDir
+    let target: DiskItem
     let staleDays: Int
     let selected: Bool
     let busy: Bool
@@ -170,36 +273,70 @@ struct TargetRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: selected ? "checkmark.square.fill" : "square")
+            Image(systemName: target.kind.canClean ? (selected ? "checkmark.square.fill" : "square") : "lock")
                 .foregroundStyle(selected ? Color.accentColor : .secondary)
+                .help(selectionHelp)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(title).fontWeight(.medium).lineLimit(1)
-                    Badge(text: sourceLabel, color: sourceColor)
+                    if target.kind != .cargo { Badge(text: target.kind.category.rawValue, color: .gray) }
+                    if target.kind == .cargo || target.source != .mainRepo {
+                        Badge(text: sourceLabel, color: sourceColor)
+                    }
                     if target.isOrphanWorktree { Badge(text: "已失效", color: .red) }
                     else if target.isStale(days: staleDays) { Badge(text: "过期", color: .orange) }
                 }
                 Text(displayPath).font(.caption).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
+                if case .modelStore(_, let names) = target.kind {
+                    ForEach(names, id: \.self) { name in
+                        Text(name).font(.caption).lineLimit(1).truncationMode(.middle).help(name)
+                    }
+                }
             }
             Spacer()
             VStack(alignment: .trailing, spacing: 2) {
                 if busy { ProgressView().controlSize(.small) }
                 else { Text(target.sizeBytes.map(Format.bytes) ?? "…").monospacedDigit() }
-                Text("增量 \(target.incrementalBytes.map(Format.bytes) ?? "…") · \(Format.age(target.lastModified))")
+                Text(activity)
                     .font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
         }
         .padding(.vertical, 6)
         .contentShape(Rectangle())
-        .onTapGesture(perform: toggle)
+        .onTapGesture { if target.kind.canClean { toggle() } }
         .contextMenu {
             Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([target.path]) }
         }
     }
 
+    private var selectionHelp: String {
+        switch target.kind {
+        case .modelStore: "请使用对应的模型工具清理"
+        case .uvCache: "请使用 uv cache clean 清理"
+        default: "选择项目"
+        }
+    }
+
+    private var activity: String {
+        let age = Format.age(target.lastModified)
+        if target.kind == .cargo {
+            return "增量 \(target.incrementalBytes.map(Format.bytes) ?? "…") · \(age)"
+        }
+        return "修改于 \(age)"
+    }
+
     /// Project name, plus the worktree name for worktrees.
     private var title: String {
+        switch target.kind {
+        case .cargo: break
+        case .modelStore(let name, _): return name
+        case .uvCache: return "uv 缓存"
+        case .pythonCache(let tool), .nodeCache(let tool): return tool + " 缓存"
+        case .pythonEnvironment, .nodeDependencies:
+            return "\(target.projectPath.lastPathComponent) / \(target.path.lastPathComponent)"
+        case .modelWeights: return target.path.lastPathComponent
+        }
         let parts = target.projectPath.pathComponents
         switch target.source {
         case .claudeWorktree:
@@ -216,7 +353,8 @@ struct TargetRow: View {
     }
 
     private var displayPath: String {
-        (target.projectPath.path as NSString).abbreviatingWithTildeInPath
+        let path = target.kind == .cargo ? target.projectPath.path : target.path.path
+        return (path as NSString).abbreviatingWithTildeInPath
     }
 
     private var sourceLabel: String {
@@ -260,10 +398,12 @@ struct SettingsView: View {
                     set: { store.roots = $0.split(separator: "\n").map(String.init) }))
                     .font(.system(.body, design: .monospaced))
                     .frame(height: 80)
+                Text("应用还会检查 Hugging Face、Ollama 及常见的 Python 和 Node.js 包缓存目录。")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 Stepper("可用空间低于 \(store.thresholdGB) GB 时通知", value: $store.thresholdGB, in: 5...500, step: 5)
-                Stepper("超过 \(store.staleDays) 天未构建算过期", value: $store.staleDays, in: 1...90)
+                Stepper("Cargo target 超过 \(store.staleDays) 天未构建算过期", value: $store.staleDays, in: 1...90)
                 Toggle("登录时启动", isOn: $launchAtLogin)
                     .onChange(of: launchAtLogin) { _, on in
                         do {
