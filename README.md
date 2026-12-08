@@ -1,21 +1,18 @@
 # Derust
 
-Derust is a macOS menu bar app. It finds the `target` directories of Rust (Cargo) projects and removes them to free disk space.
+Derust is a macOS menu bar app. It shows disk space used by Rust builds, local ML models, and Python and Node.js packages.
 
 Each git worktree has its own `target` directory. If you use AI coding tools such as Claude Code and Codex, which make a worktree for each task, these directories can use hundreds of gigabytes.
 
 ## Features
 
-- Scans `~/workspace` and `~/.codex/worktrees`. You can change these folders in Settings.
-- Finds Cargo `target` directories by their `CACHEDIR.TAG` file.
-- Shows the source of each directory: Claude worktree (`<project>/.claude/worktrees/`), Codex worktree, or main repository.
-- Marks a directory as **stale** if no build occurred in it for N days. Marks it as **orphan** if git no longer knows its worktree.
-- Gives two cleanup modes:
-  - **Clean incremental cache**: removes only the `incremental` directories. Dependencies do not compile again.
-  - **Delete target**: removes the full directory. This has the same effect as `cargo clean`.
-- Removes all stale directories with one click.
-- Skips directories where a build is running. Cargo holds a `flock` on `.cargo-lock` during a build, and Derust checks for this lock.
-- Renames a directory first, which is instant, and then deletes it in the background. If the app stops during a deletion, the next scan completes it.
+- Scans `~/workspace`, `~/.codex/worktrees`, and `~/Models` by default. Add other folders or external drives in Settings.
+- Shows the disk space for each item. Shared files can count toward more than one item.
+- Finds Cargo `target` directories and shows whether they belong to a Claude worktree, a Codex worktree, or the main repository. You can remove incremental caches or full targets. Bulk cleanup applies to stale Cargo targets only. Derust skips targets when Cargo holds a build lock.
+- Finds model weights such as SafeTensors, GGUF, ONNX, TFLite, PyTorch checkpoints, and Core ML packages. Shows the space used by Hugging Face and Ollama stores and lists the Ollama model names. Use the model tool to remove items from these stores.
+- Finds Python virtual environments with `pyvenv.cfg` and common pip and uv caches. Use `uv cache clean` to clear the uv cache.
+- Finds `node_modules` folders in Node.js projects and common npm, pnpm, Yarn, and Bun caches.
+- Moves selected model files, Python environments, and package directories to the macOS Trash after confirmation. Empty the Trash to reclaim their disk space.
 - Checks free disk space every 30 minutes. Sends a notification when free space is below a threshold (maximum one notification in 6 hours).
 
 ## Requirements
@@ -27,8 +24,10 @@ Each git worktree has its own `target` directory. If you use AI coding tools suc
 
 ```bash
 ./scripts/bundle.sh            # Builds build/Derust.app
-./scripts/bundle.sh --install  # Copies the app to /Applications and starts it
+./scripts/bundle.sh --install  # Installs the app in /Applications and starts it
 ```
+
+Open Derust again in Finder while it is running to show its window. To start Derust with the Models view open, run `open build/Derust.app --args --models` when the app is closed.
 
 ## Development
 
@@ -39,7 +38,7 @@ swift build && .build/debug/Derust --snapshot /tmp/panel.png   # Scans, then ren
 
 Code structure:
 
-- `Sources/DerustCore`: scan (`Scanner`), disk usage (`Sizer`, which uses `du`), and cleanup (`Cleaner`). No UI dependencies.
+- `Sources/DerustCore` handles scanning, disk usage, and cleanup.
 - `Sources/Derust`: the SwiftUI `MenuBarExtra` UI and app state (`Store`).
 - `Resources/AppIcon.icns`: the app icon. `scripts/make-icon.swift` draws it.
 

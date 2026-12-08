@@ -5,13 +5,12 @@ import UserNotifications
 
 @Observable @MainActor
 final class Store {
-    var targets: [TargetDir] = []
-    var selection = Set<TargetDir.ID>()
+    var targets: [DiskItem] = []
     var isScanning = false
     var isMeasuring = false
     var freeBytes: Int64?
     /// IDs of targets that are being cleaned right now.
-    var busy = Set<TargetDir.ID>()
+    var busy = Set<DiskItem.ID>()
     var message: String?
 
     // MARK: Settings (stored in UserDefaults)
@@ -47,24 +46,21 @@ final class Store {
     // MARK: Derived values
 
     var isLow: Bool { (freeBytes ?? .max) < Int64(thresholdGB) * 1_000_000_000 }
-    var totalBytes: Int64 { targets.compactMap(\.sizeBytes).reduce(0, +) }
-    var staleTargets: [TargetDir] { targets.filter { $0.isStale(days: staleDays) } }
+    var isWorking: Bool { isScanning || isMeasuring || !busy.isEmpty }
+    var staleTargets: [DiskItem] { targets.filter { $0.isStale(days: staleDays) } }
     var staleBytes: Int64 { staleTargets.compactMap(\.sizeBytes).reduce(0, +) }
-    var selectedBytes: Int64 {
-        targets.filter { selection.contains($0.id) }.compactMap(\.sizeBytes).reduce(0, +)
-    }
 
     // MARK: Actions
 
     func refreshFree() { freeBytes = Disk.availableBytes() }
 
     func scan() {
-        guard !isScanning else { return }
+        guard !isWorking else { return }
         isScanning = true
         message = nil
         let roots = self.roots.map { URL(fileURLWithPath: ($0 as NSString).expandingTildeInPath) }
         Task {
-            let result = await Task.detached { Scanner.scan(roots: roots) }.value
+            let result = await Task.detached { Scanner.scanIncludingKnownLocations(roots: roots) }.value
             // Finish deletions that an earlier run did not complete.
             Task.detached(priority: .background) { Cleaner.purge(result.leftovers) }
 
@@ -77,13 +73,12 @@ final class Store {
                 return t
             }
             sortTargets()
-            selection.formIntersection(targets.map(\.id))
             isScanning = false
             await measure(result.targets)
         }
     }
 
-    private func measure(_ list: [TargetDir]) async {
+    private func measure(_ list: [DiskItem]) async {
         isMeasuring = true
         await Sizer.measure(list) { measured in
             await MainActor.run {
@@ -100,39 +95,57 @@ final class Store {
         targets.sort { ($0.sizeBytes ?? -1, $1.lastModified) > ($1.sizeBytes ?? -1, $0.lastModified) }
     }
 
-    func clean(_ ids: Set<TargetDir.ID>, mode: CleanMode) {
-        let chosen = targets.filter { ids.contains($0.id) && !busy.contains($0.id) }
+    func clean(_ ids: Set<DiskItem.ID>, mode: CleanMode) {
+        guard !isWorking else { return }
+        let chosen = targets.filter {
+            ids.contains($0.id) && (mode == .full ? $0.kind.canClean : $0.kind == .cargo)
+        }
         guard !chosen.isEmpty else { return }
         busy.formUnion(chosen.map(\.id))
         message = nil
         Task {
             var locked: [String] = []
+            var failed: [String] = []
             var trash: [URL] = []
-            var reclaimed: Int64 = 0
+            var cargoBytes: Int64 = 0
+            var trashed = 0
+            var purgeFailed = false
             for target in chosen {
                 do {
-                    let path = target.path
-                    trash += try await Task.detached { try Cleaner.moveAside(path, mode: mode) }.value
-                    reclaimed += apply(mode, to: target)
+                    if target.kind == .cargo {
+                        trash += try await Task.detached { try Cleaner.moveAside(target.path, mode: mode) }.value
+                        cargoBytes += apply(mode, to: target)
+                    } else {
+                        _ = try await Task.detached { try Cleaner.moveToTrash(target) }.value
+                        _ = apply(.full, to: target)
+                        trashed += 1
+                    }
                 } catch CleanError.locked {
                     locked.append(target.projectPath.lastPathComponent)
                 } catch {
-                    locked.append("\(target.projectPath.lastPathComponent)（\(error.localizedDescription)）")
+                    failed.append(target.path.lastPathComponent)
                 }
-                busy.remove(target.id)
             }
-            selection.subtract(chosen.map(\.id))
-            var text = "已释放约 \(Format.bytes(reclaimed))，后台删除中…"
-            if !locked.isEmpty { text += "\n跳过（正在构建）：\(locked.joined(separator: "、"))" }
-            message = text
-            await Task.detached(priority: .utility) { Cleaner.purge(trash) }.value
+            if !trash.isEmpty {
+                message = "正在删除 Cargo 构建产物…"
+                let paths = trash
+                purgeFailed = await Task.detached(priority: .utility) { !Cleaner.purge(paths) }.value
+            }
+            var status: [String] = []
+            if purgeFailed { status.append("部分 Cargo 构建产物删除失败。") }
+            else if !trash.isEmpty { status.append("已清理 Cargo 构建产物（原占用约 \(Format.bytes(cargoBytes))）。") }
+            if trashed > 0 { status.append("\(trashed) 项已移到废纸篓。清空废纸篓后释放空间。") }
+            if !locked.isEmpty { status.append("正在构建，已跳过：\(locked.joined(separator: "、"))") }
+            if !failed.isEmpty { status.append("清理失败：\(failed.joined(separator: "、"))") }
+            if status.isEmpty { status.append("没有可清理的增量缓存。") }
+            message = status.joined(separator: "\n")
+            busy.removeAll()
             refreshFree()
-            if message == text { message = text.replacingOccurrences(of: "，后台删除中…", with: "。") }
         }
     }
 
-    /// Updates the list after a successful move. Returns the bytes freed.
-    private func apply(_ mode: CleanMode, to target: TargetDir) -> Int64 {
+    /// Updates the list after a successful move and returns the original size.
+    private func apply(_ mode: CleanMode, to target: DiskItem) -> Int64 {
         guard let i = targets.firstIndex(where: { $0.id == target.id }) else { return 0 }
         switch mode {
         case .full:
@@ -146,8 +159,6 @@ final class Store {
         }
     }
 
-    func cleanStale() { clean(Set(staleTargets.map(\.id)), mode: .full) }
-
     // MARK: Low-space notification
 
     private func checkFreeSpace() {
@@ -157,7 +168,7 @@ final class Store {
         lastNotified = Date()
         let content = UNMutableNotificationContent()
         content.title = "磁盘空间不足"
-        content.body = "只剩 \(Format.bytes(freeBytes ?? 0))。点菜单栏的 Derust 图标，清理 Rust 构建产物。"
+        content.body = "只剩 \(Format.bytes(freeBytes ?? 0))。打开 Derust 查看磁盘占用。"
         UNUserNotificationCenter.current().add(
             UNNotificationRequest(identifier: "low-space", content: content, trigger: nil))
     }

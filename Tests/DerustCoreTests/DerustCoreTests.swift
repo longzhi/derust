@@ -40,14 +40,16 @@ final class Fixture {
         try f.file("ws/java/target/classes/A.class")           // No CACHEDIR.TAG.
         try f.cargoTarget("ws/web/node_modules/pkg")           // Skipped directory.
         try f.cargoTarget("ws/.cache/thing")                   // Hidden directory.
-        try f.file("ws/app/target.derust-trash-abc/old")       // Leftover.
+        try f.file("ws/app/target.derust-trash-A1B2C3D4/CACHEDIR.TAG")
+        try f.file("ws/app/models.derust-trash-A1B2C3D4/old")
+        try f.file("ws/app/target.derust-trash-01234567/old")
 
         let result = Scanner.scan(roots: [f.url("ws"), f.url(".codex/worktrees")])
         let found = Dictionary(uniqueKeysWithValues: result.targets.map {
             ($0.projectPath.lastPathComponent, $0.source)
         })
         #expect(found == ["app": .mainRepo, "wt1": .claudeWorktree, "svc": .codexWorktree])
-        #expect(result.leftovers.map(\.lastPathComponent) == ["target.derust-trash-abc"])
+        #expect(result.leftovers.map(\.lastPathComponent) == ["target.derust-trash-A1B2C3D4"])
     }
 
     @Test func detectsOrphanWorktree() throws {
@@ -79,14 +81,97 @@ final class Fixture {
 
     @Test func staleness() {
         let now = Date()
-        let t = TargetDir(path: URL(fileURLWithPath: "/x/target"), source: .mainRepo,
+        let t = DiskItem(path: URL(fileURLWithPath: "/x/target"), source: .mainRepo,
                           lastModified: now.addingTimeInterval(-3 * 86_400), isOrphanWorktree: false)
         #expect(!t.isStale(days: 7, now: now))
         #expect(t.isStale(days: 2, now: now))
     }
+
+    @Test func findsModelsAndPackageDirectoriesWithoutCountingTheirContentsTwice() throws {
+        let f = try Fixture()
+        try f.file("models/weights.GGUF")
+        try f.file("models/model.pt", String(repeating: "a", count: 1_048_576))
+        try f.file("models/small.pth")
+        try f.file("models/random.bin", String(repeating: "a", count: 1_048_576))
+        try f.file("models/Core.mlpackage/data/weights.safetensors")
+        try f.file("project/package.json", "{}")
+        try f.file("project/node_modules/lib/weights.onnx")
+        try f.file("project/.yarn/cache/library.zip")
+        try f.file("project/.venv/pyvenv.cfg")
+        try f.file("project/.venv/lib/weights.safetensors")
+        try f.file("other/node_modules/readme.txt")
+        try f.fm.createSymbolicLink(at: f.url("models/link.gguf"), withDestinationURL: f.url("models/weights.GGUF"))
+        try f.fm.createSymbolicLink(at: f.url("linked-models"), withDestinationURL: f.url("models"))
+
+        let result = Scanner.scan(roots: [f.url("project/.venv/lib"), f.url("models"), f.root, f.url("linked-models")])
+        let items = Dictionary(uniqueKeysWithValues: result.targets.map { ($0.path.lastPathComponent, $0.kind) })
+        #expect(items == [
+            "weights.GGUF": .modelWeights, "model.pt": .modelWeights, "Core.mlpackage": .modelWeights,
+            "node_modules": .nodeDependencies, "cache": .nodeCache("Yarn"), ".venv": .pythonEnvironment,
+        ], "\(result.targets.map(\.id))")
+        #expect(result.targets.allSatisfy { !$0.isStale(days: 1, now: .distantFuture) })
+    }
+
+    @Test func findsKnownStoresAndCaches() throws {
+        let f = try Fixture()
+        try f.file("home/.cache/huggingface/hub/models--org--example/snapshots/v1/weights.safetensors")
+        try f.file("home/.cache/huggingface/hub/datasets--org--example/blobs/data")
+        try f.file("home/.cache/huggingface/hub/blobs/.huggingface-shared-blobs", "1")
+        try f.file("ollama/blobs/blob")
+        try f.file("ollama/manifests/registry.ollama.ai/library/nomic-embed-text/latest")
+        try f.file("ollama/manifests/registry.ollama.ai/org/demo/q4")
+        try f.file("ollama/manifests/unrelated")
+        try f.file("home/Library/Caches/pip/wheels/library.whl")
+        try f.file("home/.cache/uv/CACHEDIR.TAG")
+        try f.file("home/.cache/uv/archive-v0/library")
+        try f.file("home/.npm/_cacache/content-v2/package")
+        try f.file("home/Library/pnpm/store/v10/package")
+        try f.file("home/.yarn/berry/cache/package.zip")
+        try f.file("home/.bun/install/cache/package")
+
+        let result = Scanner.scanIncludingKnownLocations(roots: [], home: f.url("home"),
+                                                          environment: ["OLLAMA_MODELS": f.url("ollama").path])
+        let kinds = Set(result.targets.map(\.kind))
+        #expect(kinds == [
+            .modelStore("Ollama", modelNames: ["nomic-embed-text:latest", "org/demo:q4"]),
+            .modelStore("Hugging Face · org/example"), .modelStore("Hugging Face · 共享存储"),
+            .pythonCache("pip"), .uvCache, .nodeCache("npm"), .nodeCache("pnpm"),
+            .nodeCache("Yarn"), .nodeCache("Bun"),
+        ])
+        #expect(result.targets.count == kinds.count)
+        #expect(result.targets.filter { $0.kind.canClean }.count == 5)
+    }
+
+    @Test func measuresModelFilesAndPackages() async throws {
+        let f = try Fixture()
+        try f.file("weights.gguf", String(repeating: "m", count: 10_000))
+        try f.file("weights.mlpackage/data", String(repeating: "m", count: 10_000))
+        let targets = Scanner.scan(roots: [f.root]).targets
+        #expect(targets.count == 2)
+        await Sizer.measure(targets) { item in
+            #expect((item.sizeBytes ?? 0) > 0)
+            #expect(item.incrementalBytes == nil)
+        }
+    }
 }
 
 @Suite struct CleanerTests {
+    @Test func movesSelectedModelToTrashAndKeepsManagedStores() throws {
+        let f = try Fixture()
+        try f.file("weights.gguf")
+        let model = try #require(Scanner.scan(roots: [f.root]).targets.first)
+        let store = DiskItem(path: model.path, kind: .modelStore("Ollama"), source: .mainRepo,
+                             lastModified: .now, isOrphanWorktree: false)
+        #expect(throws: CocoaError.self) { try Cleaner.moveToTrash(store) }
+        #expect(f.fm.fileExists(atPath: model.path.path))
+
+        let moved = try Cleaner.moveToTrash(model)
+        let destination = try #require(moved)
+        defer { try? f.fm.removeItem(at: destination) }
+        #expect(!f.fm.fileExists(atPath: model.path.path))
+        #expect(try String(contentsOf: destination, encoding: .utf8) == "x")
+    }
+
     @Test func incrementalKeepsTheRest() throws {
         let f = try Fixture()
         try f.cargoTarget("p")

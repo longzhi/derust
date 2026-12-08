@@ -1,74 +1,148 @@
 import Foundation
 
-/// Finds Cargo target directories under a set of root directories.
+/// Finds files and directories that can use substantial disk space.
 public enum Scanner {
     /// Name part that marks a directory as moved aside for deletion.
     public static let trashMarker = ".derust-trash-"
 
     public static var defaultRoots: [URL] {
         let home = FileManager.default.homeDirectoryForCurrentUser
-        return [home.appendingPathComponent("workspace"),
-                home.appendingPathComponent(".codex/worktrees")]
+        return ["workspace", ".codex/worktrees", "Models"].map { home.appendingPathComponent($0) }
     }
 
     public struct Result: Sendable {
-        public var targets: [TargetDir] = []
-        /// Trash directories left by an earlier, interrupted deletion.
+        public var targets: [DiskItem] = []
+        /// Cargo target directories left by an interrupted deletion.
         public var leftovers: [URL] = []
     }
 
-    /// Directory names that never contain Cargo projects worth a visit.
     static let skippedNames: Set<String> = [
         "node_modules", "Library", ".build", "build", "dist", "Pods",
         "DerivedData", "venv", "__pycache__", "vendor",
     ]
-    /// Hidden directories that can hold worktrees. Other hidden directories are skipped.
-    static let allowedHidden: Set<String> = [".claude", ".codex"]
+    static let allowedHidden: Set<String> = [".claude", ".codex", ".yarn"]
+    private static let entryKeys: Set<URLResourceKey> = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey]
+    private static let modelExtensions: Set<String> = ["safetensors", "gguf", "onnx", "tflite", "mlmodel"]
+    private static let checkpointExtensions: Set<String> = ["ckpt", "pt", "pth"]
 
     public static func scan(roots: [URL], maxDepth: Int = 8) -> Result {
+        scan(roots: roots, maxDepth: maxDepth, known: [:])
+    }
+
+    public static func scanIncludingKnownLocations(roots: [URL], maxDepth: Int = 8,
+                                                   home: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                                   environment: [String: String] = ProcessInfo.processInfo.environment) -> Result {
+        let home = canonicalURL(home) ?? home
+        return scan(roots: roots, maxDepth: maxDepth, known: knownLocations(home: home, environment: environment))
+    }
+
+    private static func scan(roots: [URL], maxDepth: Int, known: [String: DiskItemKind]) -> Result {
         var result = Result()
         var seen = Set<String>()
-        for root in roots {
-            walk(root.standardizedFileURL, depth: 0, maxDepth: maxDepth, into: &result, seen: &seen)
+        let allRoots = roots + known.keys.map { URL(fileURLWithPath: $0) }
+        let orderedRoots = allRoots.compactMap { root -> URL? in
+            guard (try? root.resourceValues(forKeys: [.isSymbolicLinkKey]).isSymbolicLink) == false
+            else { return nil }
+            return canonicalURL(root)
+        }
+        for root in Set(orderedRoots).sorted(by: { $0.pathComponents.count < $1.pathComponents.count }) {
+            var ancestor = root
+            while ancestor.pathComponents.count > 1 && !seen.contains(ancestor.path) {
+                ancestor.deleteLastPathComponent()
+            }
+            guard !seen.contains(ancestor.path) else { continue }
+            walk(root, depth: -1, maxDepth: maxDepth, known: known, into: &result, seen: &seen)
         }
         return result
     }
 
-    private static func walk(_ dir: URL, depth: Int, maxDepth: Int,
+    private static func walk(_ url: URL, depth: Int, maxDepth: Int, known: [String: DiskItemKind],
                              into result: inout Result, seen: inout Set<String>) {
-        guard depth <= maxDepth else { return }
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isSymbolicLinkKey]
-        guard let children = try? FileManager.default.contentsOfDirectory(
-            at: dir, includingPropertiesForKeys: keys, options: []) else { return }
-
-        for child in children {
-            guard let values = try? child.resourceValues(forKeys: Set(keys)),
-                  values.isDirectory == true, values.isSymbolicLink != true else { continue }
-            let name = child.lastPathComponent
-
-            if name.contains(trashMarker) {
-                result.leftovers.append(child)
-                continue
-            }
-            if name == "target" {
-                if isCargoTarget(child), seen.insert(child.path).inserted {
-                    result.targets.append(makeTarget(child))
-                }
-                continue  // Never descend into a target directory.
-            }
-            if name == ".git" || skippedNames.contains(name) { continue }
-            if name.hasPrefix("."), !allowedHidden.contains(name) { continue }
-            walk(child, depth: depth + 1, maxDepth: maxDepth, into: &result, seen: &seen)
+        guard depth <= maxDepth,
+              let values = try? url.resourceValues(forKeys: entryKeys), values.isSymbolicLink == false
+        else { return }
+        let name = url.lastPathComponent
+        let trashPrefix = "target" + trashMarker
+        if values.isDirectory == true, name.hasPrefix(trashPrefix),
+           name.count == trashPrefix.count + 8, name.suffix(8).allSatisfy(\.isHexDigit),
+           isCargoTarget(url) {
+            if seen.insert(url.path).inserted { result.leftovers.append(url) }
+            return
         }
+        if let kind = classify(url, values: values, known: known) {
+            if seen.insert(url.path).inserted {
+                result.targets.append(kind == .cargo ? makeTarget(url) : DiskItem(
+                    path: url, kind: kind, source: Source.classify(url.path),
+                    lastModified: (try? url.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate
+                        ?? .distantPast,
+                    isOrphanWorktree: false))
+            }
+            return
+        }
+        guard values.isDirectory == true, depth < maxDepth else { return }
+        if depth >= 0 {
+            guard name != "target", name != ".git", !skippedNames.contains(name),
+                  !name.hasPrefix(".") || allowedHidden.contains(name) else { return }
+        }
+        let children = (try? FileManager.default.contentsOfDirectory(
+            at: url, includingPropertiesForKeys: Array(entryKeys))) ?? []
+        for child in children {
+            walk(child, depth: depth + 1, maxDepth: maxDepth, known: known, into: &result, seen: &seen)
+        }
+    }
+
+    private static func classify(_ url: URL, values: URLResourceValues,
+                                 known: [String: DiskItemKind]) -> DiskItemKind? {
+        let name = url.lastPathComponent
+        let ext = url.pathExtension.lowercased()
+        if values.isDirectory == true {
+            if let kind = known[url.path] { return kind }
+            if name == "target", isCargoTarget(url) { return .cargo }
+            if ext == "mlpackage" || ext == "mlmodelc" { return .modelWeights }
+            let parent = url.deletingLastPathComponent()
+            if name == "node_modules", hasFile("package.json", in: parent) || hasFile("pnpm-workspace.yaml", in: parent) {
+                return .nodeDependencies
+            }
+            if name == "cache", parent.lastPathComponent == ".yarn",
+               hasFile("package.json", in: parent.deletingLastPathComponent()) {
+                return .nodeCache("Yarn")
+            }
+            if hasFile("pyvenv.cfg", in: url) { return .pythonEnvironment }
+        } else if values.isRegularFile == true {
+            if modelExtensions.contains(ext) { return .modelWeights }
+            let probableWeights = checkpointExtensions.contains(ext)
+                || (ext == "bin" && (name.hasPrefix("pytorch_model") || name.hasPrefix("diffusion_pytorch_model")))
+            if probableWeights, (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0 >= 1_048_576 {
+                return .modelWeights
+            }
+        }
+        return nil
+    }
+
+    static func hasEntry(_ name: String, in dir: URL) -> Bool {
+        FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path)
+    }
+
+    // Directory enumeration can return /private/var for a root supplied as /var.
+    static func canonicalURL(_ url: URL) -> URL? {
+        guard let path = realpath(url.path, nil) else { return nil }
+        defer { free(path) }
+        return URL(fileURLWithPath: String(cString: path))
+    }
+
+    static func hasFile(_ name: String, in dir: URL) -> Bool {
+        var isDirectory: ObjCBool = false
+        return FileManager.default.fileExists(atPath: dir.appendingPathComponent(name).path, isDirectory: &isDirectory)
+            && !isDirectory.boolValue
     }
 
     /// Cargo writes `CACHEDIR.TAG` into every target directory it creates.
     static func isCargoTarget(_ dir: URL) -> Bool {
-        FileManager.default.fileExists(atPath: dir.appendingPathComponent("CACHEDIR.TAG").path)
+        hasFile("CACHEDIR.TAG", in: dir)
     }
 
-    static func makeTarget(_ dir: URL) -> TargetDir {
-        TargetDir(path: dir,
+    static func makeTarget(_ dir: URL) -> DiskItem {
+        DiskItem(path: dir,
                   source: Source.classify(dir.path),
                   lastModified: lastActivity(of: dir),
                   isOrphanWorktree: isOrphanWorktree(dir.deletingLastPathComponent()))

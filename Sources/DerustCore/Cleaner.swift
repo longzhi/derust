@@ -12,10 +12,22 @@ public enum CleanError: Error, Equatable {
     case locked
 }
 
-/// Removes target directories in two steps:
+/// Moves non-Cargo items to the Trash. Removes Cargo target directories in two steps:
 /// 1. `moveAside` renames them on the same volume. This is instant.
 /// 2. `purge` deletes the renamed directories, which can take a long time.
 public enum Cleaner {
+    @discardableResult
+    public static func moveToTrash(_ item: DiskItem) throws -> URL? {
+        guard item.kind.canMoveToTrash else { throw CocoaError(.fileWriteNoPermission) }
+        let path = item.path
+        guard Scanner.canonicalURL(path)?.path == path.path else {
+            throw CocoaError(.fileWriteNoPermission)
+        }
+        var destination: NSURL?
+        try FileManager.default.trashItem(at: path, resultingItemURL: &destination)
+        return destination as URL?
+    }
+
     /// Renames what `mode` removes and returns the renamed paths for `purge`.
     /// Holds every cargo build lock in the target during the rename, so a build
     /// cannot start in the middle. Throws `CleanError.locked` if a build is running.
@@ -37,15 +49,17 @@ public enum Cleaner {
         return moved
     }
 
-    /// Deletes the given directories. Blocks until done.
-    public static func purge(_ paths: [URL]) {
-        guard !paths.isEmpty else { return }
+    /// Deletes the given directories and reports whether all deletions succeeded.
+    @discardableResult
+    public static func purge(_ paths: [URL]) -> Bool {
+        guard !paths.isEmpty else { return true }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/rm")
         process.arguments = ["-rf"] + paths.map(\.path)
         process.standardError = FileHandle.nullDevice
-        guard (try? process.run()) != nil else { return }
+        guard (try? process.run()) != nil else { return false }
         process.waitUntilExit()
+        return process.terminationStatus == 0
     }
 
     /// True when a cargo process holds a build lock in the target.
