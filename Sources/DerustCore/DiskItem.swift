@@ -24,16 +24,14 @@ public enum DiskItemKind: Hashable, Sendable {
     case nodeDependencies
     case nodeCache(String)
 
-    public var canClean: Bool {
-        self == .cargo || canMoveToTrash
-    }
+    /// Title of the Hugging Face blob store that several model repositories share.
+    public static let sharedHuggingFaceStore = "Hugging Face · 共享存储"
 
-    public var canMoveToTrash: Bool {
-        switch self {
-        case .cargo, .modelStore, .uvCache: false
-        default: true
-        }
-    }
+    /// Cargo targets are deleted in place. All other items go to the Trash.
+    public var canMoveToTrash: Bool { self != .cargo }
+
+    /// True when other items keep links into this directory, so removing it breaks them.
+    public var isSharedStore: Bool { self == .modelStore(Self.sharedHuggingFaceStore) }
 }
 
 /// A file or directory found on disk.

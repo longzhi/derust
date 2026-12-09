@@ -187,6 +187,10 @@ struct ContentView: View {
                     Text("将 \(trashCount) 项移到废纸篓。清空废纸篓后释放空间。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
+                if items.contains(where: { $0.kind.isSharedStore }) {
+                    Text("包含 Hugging Face 共享存储。删除后，依赖它的 HF 模型将无法加载。")
+                        .font(.caption).fontWeight(.medium).foregroundStyle(.red)
+                }
                 if items.contains(where: { $0.kind.category == .python || $0.kind.category == .node }) {
                     Text("请先停止使用所选目录的程序。依赖可能需要重装。")
                         .font(.caption).foregroundStyle(.secondary)
@@ -209,7 +213,7 @@ struct ContentView: View {
     }
 
     private var actionButtons: some View {
-        let selectable = visibleTargets.filter { $0.kind.canClean }
+        let selectable = visibleTargets
         let selected = selection.intersection(selectable.map(\.id))
         let selectedCargo = selected.intersection(selectable.filter { $0.kind == .cargo }.map(\.id))
         return VStack(alignment: .leading, spacing: 8) {
@@ -273,9 +277,8 @@ struct TargetRow: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Image(systemName: target.kind.canClean ? (selected ? "checkmark.square.fill" : "square") : "lock")
+            Image(systemName: selected ? "checkmark.square.fill" : "square")
                 .foregroundStyle(selected ? Color.accentColor : .secondary)
-                .help(selectionHelp)
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(title).fontWeight(.medium).lineLimit(1)
@@ -304,17 +307,9 @@ struct TargetRow: View {
         }
         .padding(.vertical, 6)
         .contentShape(Rectangle())
-        .onTapGesture { if target.kind.canClean { toggle() } }
+        .onTapGesture { toggle() }
         .contextMenu {
             Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([target.path]) }
-        }
-    }
-
-    private var selectionHelp: String {
-        switch target.kind {
-        case .modelStore: "请使用对应的模型工具清理"
-        case .uvCache: "请使用 uv cache clean 清理"
-        default: "选择项目"
         }
     }
 
@@ -337,6 +332,12 @@ struct TargetRow: View {
             return "\(target.projectPath.lastPathComponent) / \(target.path.lastPathComponent)"
         case .modelWeights: return target.path.lastPathComponent
         }
+        // Name a target dir set by CARGO_TARGET_DIR, so it differs from `target` in the same project.
+        let dir = target.path.lastPathComponent
+        return dir == "target" ? projectName : "\(projectName) · \(dir)"
+    }
+
+    private var projectName: String {
         let parts = target.projectPath.pathComponents
         switch target.source {
         case .claudeWorktree:
