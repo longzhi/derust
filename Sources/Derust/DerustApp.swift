@@ -98,7 +98,8 @@ struct ContentView: View {
             footer
         }
         .padding(12)
-        .frame(width: 560)
+        // A fixed size: the menu bar panel draws and hit-tests wrongly after it resizes.
+        .frame(width: 560, height: 560)
         .onAppear {
             store.refreshFree()
             if store.targets.isEmpty { store.scan() }
@@ -151,7 +152,7 @@ struct ContentView: View {
                 }
             }
         }
-        .frame(height: 380)
+        .frame(maxHeight: .infinity)
         .overlay {
             if visibleTargets.isEmpty && !store.isScanning {
                 Text("没有找到匹配的项目").foregroundStyle(.secondary)
@@ -418,6 +419,6 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
-        .frame(height: 380)
+        .frame(maxHeight: .infinity)
     }
 }
