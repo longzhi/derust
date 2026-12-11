@@ -21,13 +21,17 @@ final class Fixture {
         try contents.write(to: u, atomically: true, encoding: .utf8)
     }
 
+    /// The tag that Cargo writes into each target directory.
+    static let cargoTag = "Signature: 8a477f597d28d172789f06886806bc55\n"
+        + "# This file is a cache directory tag created by cargo.\n"
+
     /// A Cargo target dir with a debug profile and an incremental cache.
-    func cargoTarget(_ project: String) throws {
+    func cargoTarget(_ project: String, dir: String = "target") throws {
         try file("\(project)/Cargo.toml")
-        try file("\(project)/target/CACHEDIR.TAG")
-        try file("\(project)/target/debug/.cargo-lock", "")
-        try file("\(project)/target/debug/deps/libfoo.rlib", String(repeating: "a", count: 10_000))
-        try file("\(project)/target/debug/incremental/foo-1/s.bin", String(repeating: "b", count: 10_000))
+        try file("\(project)/\(dir)/CACHEDIR.TAG", Self.cargoTag)
+        try file("\(project)/\(dir)/debug/.cargo-lock", "")
+        try file("\(project)/\(dir)/debug/deps/libfoo.rlib", String(repeating: "a", count: 10_000))
+        try file("\(project)/\(dir)/debug/incremental/foo-1/s.bin", String(repeating: "b", count: 10_000))
     }
 }
 
@@ -40,7 +44,7 @@ final class Fixture {
         try f.file("ws/java/target/classes/A.class")           // No CACHEDIR.TAG.
         try f.cargoTarget("ws/web/node_modules/pkg")           // Skipped directory.
         try f.cargoTarget("ws/.cache/thing")                   // Hidden directory.
-        try f.file("ws/app/target.derust-trash-A1B2C3D4/CACHEDIR.TAG")
+        try f.file("ws/app/target.derust-trash-A1B2C3D4/CACHEDIR.TAG", Fixture.cargoTag)
         try f.file("ws/app/models.derust-trash-A1B2C3D4/old")
         try f.file("ws/app/target.derust-trash-01234567/old")
 
@@ -50,6 +54,19 @@ final class Fixture {
         })
         #expect(found == ["app": .mainRepo, "wt1": .claudeWorktree, "svc": .codexWorktree])
         #expect(result.leftovers.map(\.lastPathComponent) == ["target.derust-trash-A1B2C3D4"])
+    }
+
+    @Test func findsTargetsWithCustomNames() throws {
+        let f = try Fixture()
+        try f.cargoTarget("ws/os", dir: "target-linux")           // CARGO_TARGET_DIR=target-linux
+        try f.cargoTarget("ws/os", dir: "target")
+        try f.file("ws/os/target-linux.derust-trash-A1B2C3D4/CACHEDIR.TAG", Fixture.cargoTag)
+        try f.file("ws/tool/build/CACHEDIR.TAG", "Signature: 8a477f597d28d172789f06886806bc55\n")
+
+        let result = Scanner.scan(roots: [f.url("ws")])
+        #expect(Set(result.targets.map(\.path.lastPathComponent)) == ["target", "target-linux"])
+        #expect(result.targets.allSatisfy { $0.projectPath.lastPathComponent == "os" })
+        #expect(result.leftovers.map(\.lastPathComponent) == ["target-linux.derust-trash-A1B2C3D4"])
     }
 
     @Test func detectsOrphanWorktree() throws {
@@ -139,7 +156,7 @@ final class Fixture {
             .nodeCache("Yarn"), .nodeCache("Bun"),
         ])
         #expect(result.targets.count == kinds.count)
-        #expect(result.targets.filter { $0.kind.canClean }.count == 5)
+        #expect(result.targets.allSatisfy { $0.kind.canMoveToTrash })
     }
 
     @Test func measuresModelFilesAndPackages() async throws {
@@ -156,20 +173,29 @@ final class Fixture {
 }
 
 @Suite struct CleanerTests {
-    @Test func movesSelectedModelToTrashAndKeepsManagedStores() throws {
+    @Test func movesModelStoreToTrashButNotCargoTargets() throws {
         let f = try Fixture()
-        try f.file("weights.gguf")
-        let model = try #require(Scanner.scan(roots: [f.root]).targets.first)
-        let store = DiskItem(path: model.path, kind: .modelStore("Ollama"), source: .mainRepo,
+        try f.file("ollama/blobs/sha256-1")
+        let path = try #require(Scanner.canonicalURL(f.url("ollama")))
+        let cargo = DiskItem(path: path, kind: .cargo, source: .mainRepo,
                              lastModified: .now, isOrphanWorktree: false)
-        #expect(throws: CocoaError.self) { try Cleaner.moveToTrash(store) }
-        #expect(f.fm.fileExists(atPath: model.path.path))
+        #expect(throws: CocoaError.self) { try Cleaner.moveToTrash(cargo) }
+        #expect(f.fm.fileExists(atPath: path.path))
 
-        let moved = try Cleaner.moveToTrash(model)
+        let store = DiskItem(path: path, kind: .modelStore("Ollama"), source: .mainRepo,
+                             lastModified: .now, isOrphanWorktree: false)
+        let moved = try Cleaner.moveToTrash(store)
         let destination = try #require(moved)
         defer { try? f.fm.removeItem(at: destination) }
-        #expect(!f.fm.fileExists(atPath: model.path.path))
-        #expect(try String(contentsOf: destination, encoding: .utf8) == "x")
+        #expect(!f.fm.fileExists(atPath: path.path))
+        #expect(f.fm.fileExists(atPath: destination.appendingPathComponent("blobs/sha256-1").path))
+    }
+
+    @Test func onlyTheHuggingFaceBlobStoreIsShared() {
+        #expect(DiskItemKind.modelStore(DiskItemKind.sharedHuggingFaceStore).isSharedStore)
+        #expect(!DiskItemKind.modelStore("Hugging Face · org/example").isSharedStore)
+        #expect(!DiskItemKind.modelStore("Ollama", modelNames: ["a"]).isSharedStore)
+        #expect(!DiskItemKind.uvCache.isSharedStore)
     }
 
     @Test func incrementalKeepsTheRest() throws {

@@ -40,7 +40,7 @@ extension Scanner {
         }
         let shared = hfHub.appendingPathComponent("blobs")
         if hasEntry(".huggingface-shared-blobs", in: shared) {
-            known[shared.path] = .modelStore("Hugging Face · 共享存储")
+            known[shared.path] = .modelStore(DiskItemKind.sharedHuggingFaceStore)
         }
         var existing: [String: DiskItemKind] = [:]
         for (path, kind) in known {

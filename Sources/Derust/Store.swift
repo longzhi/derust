@@ -98,7 +98,7 @@ final class Store {
     func clean(_ ids: Set<DiskItem.ID>, mode: CleanMode) {
         guard !isWorking else { return }
         let chosen = targets.filter {
-            ids.contains($0.id) && (mode == .full ? $0.kind.canClean : $0.kind == .cargo)
+            ids.contains($0.id) && (mode == .full || $0.kind == .cargo)
         }
         guard !chosen.isEmpty else { return }
         busy.formUnion(chosen.map(\.id))

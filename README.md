@@ -9,10 +9,10 @@ Each git worktree has its own `target` directory. If you use AI coding tools suc
 - Scans `~/workspace`, `~/.codex/worktrees`, and `~/Models` by default. Add other folders or external drives in Settings.
 - Shows the disk space for each item. Shared files can count toward more than one item.
 - Finds Cargo `target` directories and shows whether they belong to a Claude worktree, a Codex worktree, or the main repository. You can remove incremental caches or full targets. Bulk cleanup applies to stale Cargo targets only. Derust skips targets when Cargo holds a build lock.
-- Finds model weights such as SafeTensors, GGUF, ONNX, TFLite, PyTorch checkpoints, and Core ML packages. Shows the space used by Hugging Face and Ollama stores and lists the Ollama model names. Use the model tool to remove items from these stores.
-- Finds Python virtual environments with `pyvenv.cfg` and common pip and uv caches. Use `uv cache clean` to clear the uv cache.
+- Finds model weights such as SafeTensors, GGUF, ONNX, TFLite, PyTorch checkpoints, and Core ML packages. Shows the space used by Hugging Face and Ollama stores and lists the Ollama model names.
+- Finds Python virtual environments with `pyvenv.cfg` and common pip and uv caches.
 - Finds `node_modules` folders in Node.js projects and common npm, pnpm, Yarn, and Bun caches.
-- Moves selected model files, Python environments, and package directories to the macOS Trash after confirmation. Empty the Trash to reclaim their disk space.
+- Moves selected model files, model stores, Python environments, caches, and package directories to the macOS Trash after confirmation. Empty the Trash to reclaim their disk space. The confirmation warns you when the selection includes the shared Hugging Face blob store, because the models that link to it stop loading.
 - Checks free disk space every 30 minutes. Sends a notification when free space is below a threshold (maximum one notification in 6 hours).
 
 ## Requirements

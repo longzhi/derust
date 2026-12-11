@@ -62,9 +62,8 @@ public enum Scanner {
               let values = try? url.resourceValues(forKeys: entryKeys), values.isSymbolicLink == false
         else { return }
         let name = url.lastPathComponent
-        let trashPrefix = "target" + trashMarker
-        if values.isDirectory == true, name.hasPrefix(trashPrefix),
-           name.count == trashPrefix.count + 8, name.suffix(8).allSatisfy(\.isHexDigit),
+        if values.isDirectory == true, let marker = name.range(of: trashMarker),
+           name[marker.upperBound...].count == 8, name.suffix(8).allSatisfy(\.isHexDigit),
            isCargoTarget(url) {
             if seen.insert(url.path).inserted { result.leftovers.append(url) }
             return
@@ -97,7 +96,7 @@ public enum Scanner {
         let ext = url.pathExtension.lowercased()
         if values.isDirectory == true {
             if let kind = known[url.path] { return kind }
-            if name == "target", isCargoTarget(url) { return .cargo }
+            if isCargoTarget(url) { return .cargo }
             if ext == "mlpackage" || ext == "mlmodelc" { return .modelWeights }
             let parent = url.deletingLastPathComponent()
             if name == "node_modules", hasFile("package.json", in: parent) || hasFile("pnpm-workspace.yaml", in: parent) {
@@ -136,9 +135,13 @@ public enum Scanner {
             && !isDirectory.boolValue
     }
 
-    /// Cargo writes `CACHEDIR.TAG` into every target directory it creates.
+    /// Cargo writes `CACHEDIR.TAG` into every target directory it creates, whatever
+    /// `CARGO_TARGET_DIR` names it. Other tools write the same file, so check its text.
     static func isCargoTarget(_ dir: URL) -> Bool {
-        hasFile("CACHEDIR.TAG", in: dir)
+        let tag = dir.appendingPathComponent("CACHEDIR.TAG")
+        guard hasFile("CACHEDIR.TAG", in: dir),
+              let text = try? String(contentsOf: tag, encoding: .utf8) else { return false }
+        return text.contains("created by cargo")
     }
 
     static func makeTarget(_ dir: URL) -> DiskItem {
